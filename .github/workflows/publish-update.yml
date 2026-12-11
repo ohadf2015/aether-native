@@ -1,0 +1,75 @@
+name: publish-update
+
+# Publishes an over-the-air update (EAS Update) of the Aether teammate app from ohadf2015/aether@main.
+# Installed apps with the same app version download it in the background and run it on their next start;
+# one that raises expo.extra.criticalUpdate in app.json restarts them at once.
+#
+# The sideload APK (android-apk.yml) and EAS production builds take the `production` channel; EAS preview
+# builds take `preview`. Needs the EXPO_TOKEN secret (an Expo access token for the ohadf2015 account).
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to publish to
+        type: choice
+        options: [production, preview]
+        default: production
+  repository_dispatch:
+    types: [update]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-update-${{ github.event.inputs.channel || github.event.client_payload.channel || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CHANNEL: ${{ github.event.inputs.channel || github.event.client_payload.channel || 'production' }}
+    steps:
+      - name: check channel
+        run: |
+          case "$CHANNEL" in
+            production|preview) ;;
+            *) echo "unknown channel: $CHANNEL"; exit 1 ;;
+          esac
+
+      - name: checkout aether
+        uses: actions/checkout@v4
+        with:
+          repository: ohadf2015/aether
+          token: ${{ secrets.AETHER_CLONE_TOKEN }}
+          path: aether
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: aether/apps/mobile/package-lock.json
+
+      - name: install
+        working-directory: aether/apps/mobile
+        run: |
+          for i in 1 2 3; do
+            npm ci && exit 0
+            echo "npm ci attempt $i failed, retrying"
+            sleep 20
+          done
+          exit 1
+
+      # --channel publishes to the branch the channel points at (a branch of the same name by default) and
+      # creates both the first time. A build not made by EAS never creates its channel, so --branch alone
+      # would publish an update that the sideload APK never asks for.
+      - name: publish
+        working-directory: aether/apps/mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then echo "EXPO_TOKEN secret is not set"; exit 1; fi
+          SHA=$(git -C "$GITHUB_WORKSPACE/aether" rev-parse --short HEAD)
+          npx --yes eas-cli@latest update --channel "$CHANNEL" --message "$SHA" --non-interactive
